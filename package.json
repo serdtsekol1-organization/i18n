@@ -53,6 +53,7 @@
     "stub": "nuxt-module-build build --stub .",
     "prepack": "pnpm build",
     "release": "bumpp --commit \"release: v%s\" --push --tag",
+    "publish:github": "node ./scripts/publish-github-packages.mjs",
     "dev": "nuxt dev playground",
     "dev:prepare": "nuxt-module-build build --stub && nuxt-module-build prepare",
     "dev:build": "nuxt build playground",

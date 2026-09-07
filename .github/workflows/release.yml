@@ -13,7 +13,10 @@ on:
       - 'v*'
 
 jobs:
+  # Fork publishes to GitHub Packages instead of npmjs.org.
+  # See .github/workflows/publish-github-packages.yml
   release:
+    if: false
     runs-on: ubuntu-latest
     steps:
       - name: Checkout codes

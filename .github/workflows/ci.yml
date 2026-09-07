@@ -126,12 +126,9 @@ jobs:
       - name: Testing
         run: pnpm test
 
+  # Fork publishes to GitHub Packages instead of npmjs.org.
   edge-release:
-    if: |
-      github.event_name == 'push' &&
-      !startsWith(github.event.head_commit.message, '[skip-release]') &&
-      !startsWith(github.event.head_commit.message, 'chore') &&
-      !startsWith(github.event.head_commit.message, 'docs')
+    if: false
     needs:
       - lint
       - build
