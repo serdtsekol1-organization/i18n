@@ -7,11 +7,11 @@
     "dev": "nuxi dev",
     "generate": "nuxi generate",
     "preview": "nuxi preview",
-    "test:types": "nuxi prepare && vue-tsc -b --noEmit"
+    "test:types": "nuxi prepare && vue-tsc -b --noEmit && nuxi prepare --envName compact && vue-tsc -b --noEmit"
   },
   "devDependencies": {
     "@nuxtjs/i18n": "latest",
     "nuxt": "latest",
-    "vue-tsc": "^3.3.8"
+    "vue-tsc": "^3.3.14"
   }
 }

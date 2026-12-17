@@ -1,5 +1,7 @@
-import { useCookie, useNuxtApp, useRequestEvent } from '#imports'
-import { ref, watch } from 'vue'
+import { tryUseNuxtApp, useCookie, useNuxtApp, useRequestEvent, useRoute } from '#imports'
+import { getCurrentInstance, ref, watch } from 'vue'
+import { withoutFragment } from 'ufo'
+import { useI18n as _useI18n } from 'vue-i18n'
 import { _useLocaleHead, _useSetI18nParams } from '../routing/head'
 import { useComposableContext } from '../composable-context'
 import { localePath, localeRoute, switchLocalePath } from '../routing/routing'
@@ -18,6 +20,7 @@ import type { NuxtApp } from '#app'
 
 export * from 'vue-i18n'
 export * from './shared'
+export type { NuxtLinkLocaleProps, NuxtLinkLocaleSlotProps, NuxtLinkLocaleSlots } from '../components/NuxtLinkLocale'
 
 declare module '#app' {
   interface NuxtApp {
@@ -26,11 +29,11 @@ declare module '#app' {
     $routeBaseName: RouteBaseNameFunction
     $switchLocalePath: SwitchLocalePathFunction
     /**
-     * @deprecated use {@link useLocaleHead} instead
+     * @deprecated will be removed in v11, use {@link useLocaleHead} instead
      */
     $localeHead: LocaleHeadFunction
     /**
-     * @deprecated use {@link $routeBaseName} instead
+     * @deprecated will be removed in v11, use {@link $routeBaseName} instead
      */
     $getRouteBaseName: RouteBaseNameFunction
   }
@@ -43,11 +46,11 @@ declare module 'vue' {
     $routeBaseName: RouteBaseNameFunction
     $switchLocalePath: SwitchLocalePathFunction
     /**
-     * @deprecated use {@link useLocaleHead} instead
+     * @deprecated will be removed in v11, use {@link useLocaleHead} instead
      */
     $localeHead: LocaleHeadFunction
     /**
-     * @deprecated use {@link $routeBaseName} instead
+     * @deprecated will be removed in v11, use {@link $routeBaseName} instead
      */
     $getRouteBaseName: RouteBaseNameFunction
   }
@@ -67,7 +70,9 @@ export type SetI18nParamsFunction = (params: I18nRouteMeta) => void
  */
 export function useSetI18nParams(seo?: SeoAttributesOptions, nuxtApp: NuxtApp = useNuxtApp()): SetI18nParamsFunction {
   const common = useComposableContext(nuxtApp)
-  return _useSetI18nParams(common, seo)
+  // inside a page `useRoute()` is the route that page renders, it stays put while the page is being left
+  const route = getCurrentInstance()?.appContext.app.$nuxt === nuxtApp ? useRoute() : undefined
+  return _useSetI18nParams(common, seo, undefined, route === nuxtApp._route ? undefined : route)
 }
 
 /**
@@ -211,7 +216,11 @@ export type SwitchLocalePathFunction = (locale: Locale) => string
  */
 export function useSwitchLocalePath(nuxtApp: NuxtApp = useNuxtApp()): SwitchLocalePathFunction {
   const common = useComposableContext(nuxtApp)
-  return locale => switchLocalePath(common, locale)
+  return (locale) => {
+    const path = switchLocalePath(common, locale)
+    // the hash never reaches the server, it is left out until the server rendered html is hydrated (#3701)
+    return path.includes('#') && common.hydrating.value ? withoutFragment(path) : path
+  }
 }
 
 /**
@@ -245,6 +254,27 @@ export function useCookieLocale(nuxtApp: NuxtApp = useNuxtApp()): Ref<string> {
   return locale
 }
 
+/**
+ * Vue I18n's `useI18n`, explaining where it can be called during development
+ */
+export const useI18n = ((options?: Parameters<typeof _useI18n>[0]) => {
+  if (import.meta.dev && !getCurrentInstance()) {
+    // internal, Nuxt sets this to the path of the running middleware during development
+    const middleware = tryUseNuxtApp()?._processingMiddleware
+    const where = typeof middleware === 'string'
+      ? `while running route middleware \`${middleware}\``
+      : '(e.g. in a store, route middleware or plugin)'
+    const error = new Error(
+      `[nuxt-i18n] \`useI18n()\` was called outside of a component \`setup\` function ${where}, `
+      + 'use `useNuxtApp().$i18n` instead. Learn more: https://i18n.nuxtjs.org/docs/getting-started/usage#usage-outside-of-components',
+    )
+    // start the trace at the caller
+    Error.captureStackTrace?.(error, useI18n)
+    throw error
+  }
+  return _useI18n(options)
+}) as typeof _useI18n
+
 const warnRuntimeUsage = (method: string) =>
   console.warn(
     method
@@ -271,6 +301,8 @@ export interface I18nRoute {
  * Define custom route for page component
  *
  * @param route - The custom route
+ *
+ * @deprecated will be removed in v11, use `definePageMeta({ i18n })` instead
  */
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
 export function defineI18nRoute(route: I18nRoute | false): void {

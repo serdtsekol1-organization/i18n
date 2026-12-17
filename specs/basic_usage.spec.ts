@@ -540,6 +540,17 @@ describe('basic usage', async () => {
       )
     })
 
+    test('`useId` after a `SwitchLocalePathLink` is the same on server and client', async () => {
+      const serverId = await (await getDom(await $fetch('/products/big-chair'))).locator('.use-id').getAttribute('id')
+      const { page } = await renderPage('/products/big-chair')
+      await expect.poll(() => page.locator('.use-id').innerText()).toEqual(serverId)
+    })
+
+    test('dynamic parameters set after rendering a `SwitchLocalePathLink` are rendered during SSR', async () => {
+      const dom = await getDom(await $fetch('/late-params/big-chair'))
+      expect(await dom.locator('#late-params-link-nl')?.getAttribute('href')).toEqual('/nl/late-params/grote-stoel')
+    })
+
     test('encode localized path to prevent XSS', async () => {
       const url = `/experimental//"><script>console.log('xss')</script><`
 
@@ -583,9 +594,49 @@ describe('basic usage', async () => {
       expect(jaRes?.['server-key']).toMatch('こんにちは！')
     })
 
+    test('(#3690) a second Nuxt app on the page resolves routes with its own router', async () => {
+      const { page } = await renderPage('/second-app')
+      await expect.poll(() => page.locator('#second-app-switched-path').innerText()).toEqual('/fr/about')
+    })
+
+    test('(#4144) server routes do not set up the i18n server context', async () => {
+      expect(await $fetch('/api/i18n-context')).toEqual({ initialized: false })
+      expect(await $fetch('/api/i18n-context?next=/__nuxt_island/example')).toEqual({ initialized: false })
+    })
+
+    test('(#4144) server components are rendered with the i18n server context', async () => {
+      const html = await $fetch<string>('/server-component')
+      expect(html).toMatch(/id="server-context"[^>]*>true</)
+      const dom = await getDom(html)
+      expect(await dom.locator('#server-component-link-fr')?.getAttribute('href')).toEqual('/fr/server-component')
+    })
+
     test('(#2220) vue-i18n message compiler works in server routes', async () => {
       const res = await $fetch('/api/vue-i18n-compile')
       expect(res).toMatchObject({ message: 'Hello, nitro!' })
+    })
+
+    test('(#4129) dynamic parameters are not passed on to the next page', async () => {
+      const { page } = await renderPage('/products/big-chair')
+      await expect.poll(() => page.locator('#switch-locale-path-link-nl').getAttribute('href')).toEqual('/nl/products/grote-stoel')
+
+      // the product page stays mounted while the async page resolves
+      // @ts-expect-error untyped
+      await page.evaluate(() => window.useNuxtApp?.().$router.push('/async-setup'))
+      await page.locator('#async-setup').waitFor()
+
+      // @ts-expect-error untyped
+      const params = await page.evaluate(() => window.useNuxtApp?.().$router.currentRoute.value.meta.nuxtI18nInternal)
+      expect(params).toBeUndefined()
+    })
+
+    test('(#3701) `switchLocalePath` keeps the hash of a server rendered page', async () => {
+      const { page } = await renderPage('/about#my-hash')
+
+      // the server renders the links without the hash, it is added once they are hydrated
+      await expect.poll(() => page.locator('#switch-locale-path-link-en').getAttribute('href')).toEqual('/about#my-hash')
+      await expect.poll(() => page.locator('#switch-locale-path-link-nl').getAttribute('href')).toEqual('/nl/about#my-hash')
+      await expect.poll(() => page.locator('#nuxt-locale-link-nl').getAttribute('href')).toEqual('/nl/about#my-hash')
     })
 
     test('dynamic parameters', async () => {

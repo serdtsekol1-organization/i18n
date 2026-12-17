@@ -1,4 +1,4 @@
-import { addBuildPlugin, addVitePlugin, addWebpackPlugin, useNuxt } from '@nuxt/kit'
+import { addBuildPlugin, addRspackPlugin, addVitePlugin, addWebpackPlugin, extendViteConfig, useNuxt } from '@nuxt/kit'
 import VueI18nPlugin from '@intlify/unplugin-vue-i18n'
 import { toArray } from './utils'
 import { TransformMacroPlugin } from './transform/macros'
@@ -6,7 +6,6 @@ import { ResourcePlugin } from './transform/resource'
 import { JsonParseMessagesPlugin } from './transform/json-parse'
 import { TransformI18nFunctionPlugin } from './transform/i18n-function-injection'
 import { HeistPlugin } from './transform/heist'
-import { addDefinePlugin } from 'nuxt-define'
 
 import type { Nuxt } from '@nuxt/schema'
 import type { PluginOptions } from '@intlify/unplugin-vue-i18n'
@@ -23,15 +22,11 @@ export function extendBundler(ctx: ResolvedI18nContext, nuxt: Nuxt) {
     sourcemap: !!nuxt.options.sourcemap.server || !!nuxt.options.sourcemap.client,
   }
   const resourcePlugin = ResourcePlugin(pluginOptions, ctx)
-  const jsonParsePlugin = ctx.options.experimental.optimizeMessageBundling ? JsonParseMessagesPlugin(ctx) : undefined
 
   addBuildPlugin(resourcePlugin)
   nuxt.hook('nitro:config', async (cfg) => {
     cfg.rollupConfig!.plugins = (await cfg.rollupConfig!.plugins) || []
     cfg.rollupConfig!.plugins = toArray(cfg.rollupConfig!.plugins)
-    if (jsonParsePlugin) {
-      cfg.rollupConfig!.plugins.push(jsonParsePlugin.rollup())
-    }
     cfg.rollupConfig!.plugins.push(HeistPlugin(pluginOptions, ctx).rollup())
     cfg.rollupConfig!.plugins.push(resourcePlugin.rollup())
   })
@@ -62,7 +57,7 @@ export function extendBundler(ctx: ResolvedI18nContext, nuxt: Nuxt) {
       include: localePaths.filter(x => !ctx.rawResourcePaths.has(x)),
     }
     // `prepend` - without it kit appends after ResourcePlugin, which then claims the virtual ids
-    addVitePlugin(() => jsonParsePlugin!.vite(), { client: false, prepend: true })
+    addVitePlugin(() => JsonParseMessagesPlugin(ctx).vite(), { client: false, prepend: true })
     // `prepend` - kit's environment wrapper drops the inner `enforce: 'pre'` for `post`, landing
     // the resource transform after vite's builtin json-to-esm (#4116)
     addVitePlugin(() => VueI18nPlugin.vite(vueI18nPluginOptions), { server: false, prepend: true })
@@ -81,9 +76,22 @@ export function extendBundler(ctx: ResolvedI18nContext, nuxt: Nuxt) {
 
   // `staticDeploy` is only known once nitro has applied its preset, which is still before the
   // bundlers read their config - registering now would freeze the defines that depend on it
-  nuxt.hook('nitro:init', async () => {
-    await addDefinePlugin(getDefineConfig(ctx))
+  nuxt.hook('nitro:init', () => {
+    const define = getDefineConfig(ctx)
+    extendViteConfig((config) => {
+      config.define = Object.assign({}, config.define, define)
+    })
+    const definePlugin = {
+      apply: (compiler: DefinePluginCompiler) => new compiler.webpack.DefinePlugin(define).apply(compiler),
+    }
+    addWebpackPlugin(definePlugin)
+    addRspackPlugin(definePlugin)
   })
+}
+
+interface DefinePluginCompiler {
+  // a method, an arrow property is not assignable once the types of webpack or rspack are installed
+  webpack: { DefinePlugin: new (define: Record<string, string>) => { apply(compiler: DefinePluginCompiler): void } }
 }
 
 export function getDefineConfig(
@@ -102,7 +110,7 @@ export function getDefineConfig(
   const stripMessagesPayload = rawOptions.experimental?.stripMessagesPayload ?? !!options.experimental.preload
 
   const common = {
-    __IS_SSR__: String(nuxt.options.ssr),
+    __IS_SSR__: String(ctx.ssr),
     __IS_SSG__: String(ctx.staticDeploy),
     __PARALLEL_PLUGIN__: String(options.parallelPlugin),
     __DYNAMIC_PARAMS_KEY__: JSON.stringify(DYNAMIC_PARAMS_KEY),
@@ -121,6 +129,7 @@ export function getDefineConfig(
     __I18N_HTTP_CACHE_DURATION__: JSON.stringify(options.experimental.httpCacheDuration ?? 10),
     __I18N_DYNAMIC_LOCALES__: JSON.stringify(dynamicLocales),
     __I18N_UNDELIVERABLE_LOCALES__: JSON.stringify(undeliverableLocales),
+    __I18N_APP_CONTEXT_CONFIG__: String(ctx.vueI18nConfigPaths.some(x => x.appContext)),
     __I18N_STRIP_UNUSED__: JSON.stringify(stripMessagesPayload),
     __I18N_PRELOAD__: JSON.stringify(!!options.experimental.preload),
 
@@ -157,7 +166,8 @@ export function getDefineConfig(
       __VUE_I18N_LEGACY_API__: String(!(options.bundle?.compositionOnly ?? true)),
       __VUE_I18N_FULL_INSTALL__: String(options.bundle?.fullInstall ?? true),
       __INTLIFY_PROD_DEVTOOLS__: 'false',
-      __INTLIFY_DROP_MESSAGE_COMPILER__: String(options.bundle?.dropMessageCompiler ?? false),
+      // nitro compiles the messages for `useTranslation` at runtime
+      __INTLIFY_DROP_MESSAGE_COMPILER__: String(!server && (options.bundle?.dropMessageCompiler ?? false)),
     }
   }
 

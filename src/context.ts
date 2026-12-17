@@ -21,6 +21,11 @@ export interface I18nNuxtContext {
   distDir: string
   runtimeDir: string
   i18nLayers: LayerWithI18n[]
+  /**
+   * Whether pages are rendered on the server. Read at setup - Nuxt later enables `nuxt.options.ssr`
+   * to render the component islands of a client-only app, which still renders no page (#4189)
+   */
+  ssr: boolean
 }
 
 /**
@@ -56,8 +61,8 @@ const isDynamicMeta = (meta: FileMeta) => meta.type !== 'static' && meta.cache =
 export function resolveDeliveryLocales(localeInfo: LocaleInfo[]) {
   return {
     dynamicLocales: localeInfo.filter(x => x.meta.some(isDynamicMeta)).map(x => x.code),
-    // one list, because nothing downstream cares which of the two reasons applies
-    undeliverableLocales: localeInfo.filter(x => x.meta.some(m => !m.serializable || m.appContext)).map(x => x.code),
+    // one list, because nothing downstream cares which of the reasons applies
+    undeliverableLocales: localeInfo.filter(x => !x.meta.length || x.meta.some(m => !m.serializable || m.appContext)).map(x => x.code),
   }
 }
 
@@ -87,7 +92,7 @@ export function createContext(userOptions: NuxtI18nOptions, nuxt: Nuxt): I18nNux
     i18nLayers.push({ config: l, i18n, i18nDir, i18nDetector })
   }
 
-  return { options, rawOptions, resolver, distDir, runtimeDir, i18nLayers }
+  return { options, rawOptions, resolver, distDir, runtimeDir, i18nLayers, ssr: nuxt.options.ssr }
 }
 
 export async function resolveContext(ctx: I18nNuxtContext, nuxt: Nuxt): Promise<ResolvedI18nContext> {
@@ -110,13 +115,10 @@ export async function resolveContext(ctx: I18nNuxtContext, nuxt: Nuxt): Promise<
     ? resolveRawResourcePaths(localeFilePaths)
     : new Set<string>()
 
-  // raw resources ship as lazily read nitro server assets, keeping message data out of the
-  // server bundles - dev keeps eager imports for HMR and virtual file support
-  if (!nuxt.options.dev) {
-    for (const meta of localeFileMetas) {
-      if (rawResourcePaths.has(meta.path)) {
-        meta.assetKey = `${meta.hash}.json`
-      }
+  // raw resources ship as lazily read nitro server assets, keeping message data out of the server bundles
+  for (const meta of localeFileMetas) {
+    if (rawResourcePaths.has(meta.path)) {
+      meta.assetKey = `${meta.hash}.json`
     }
   }
 

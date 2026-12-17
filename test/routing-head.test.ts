@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, test } from 'vitest'
+import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { createRoutingContext } from '../src/runtime/routing/context'
-import { setupMultiDomainLocales } from '../src/runtime/routing/domain'
-import { _useLocaleHead, _useSetI18nParams, localeHead, missesClusterFallback } from '../src/runtime/routing/head'
+import { resolveDomainRoutes } from '../src/runtime/routing/domain'
+import { _useLocaleHead, _useSetI18nParams, localeHead, missesClusterFallback, settleI18nParams } from '../src/runtime/routing/head'
+import { shouldScanSwitchLocalePathLinks } from '../src/runtime/plugins/switch-locale-path-ssr'
 import { switchLocalePath } from '../src/runtime/routing/routing'
 import { headEntries } from './mocks/imports'
 import { resolveDefaultLocale } from '../src/runtime/shared/locales'
@@ -58,10 +59,6 @@ function createTestContext(initialLocale = 'en', opts: TestContextOptions = {}) 
   const { strictSeo = false, domains = false, defaultLocale: configuredDefault = 'en' } = opts
   let locale = initialLocale
   const cluster = typeof domains === 'object' ? (domains.locales ?? clusterLocales) : undefined
-  const router = createRouter({
-    history: createMemoryHistory(),
-    routes: cluster ? clusterRoutesFor(cluster) : routes,
-  })
   const head = { patches: [] as I18nHeadMetaInfo[], patch(val: I18nHeadMetaInfo) { this.patches.push(val) } }
   const domainLocales = getNormalizedLocales(
     locales.map(l => ({ ...l, domain: `${l.code}.example.com`, defaultForDomains: [`${l.code}.example.com`] })),
@@ -72,10 +69,11 @@ function createTestContext(initialLocale = 'en', opts: TestContextOptions = {}) 
     : domains ? `${initialLocale}.example.com` : 'example.com'
   // resolved the way the runtime plugin does, rather than supplied
   const hostDefault = resolveDefaultLocale(host, configuredDefault, testLocales)
-  if (domains) {
-    // rebuild the route table for the current host, mirrors the runtime plugin
-    setupMultiDomainLocales(hostDefault, 'prefix_except_default', router)
-  }
+  const baseRoutes = cluster ? clusterRoutesFor(cluster) : routes
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: domains ? resolveDomainRoutes(baseRoutes, hostDefault, 'prefix_except_default') : baseRoutes,
+  })
   const ctx = {
     ...createRoutingContext({
       router,
@@ -164,6 +162,29 @@ describe('localeHead', () => {
     await router.push('/products/big-chair?foo=bar')
     const noMatch = localeHead(ctx, { seo: { canonicalQueries: ['page'] } })
     expect(noMatch.link.find(x => x.rel === 'canonical')!.href).toBe('https://example.com/products/big-chair')
+  })
+
+  test('(#4182) a missing `baseUrl` is only reported when seo links are generated', async () => {
+    const { router, ctx } = createTestContext('en')
+    ctx.getBaseUrl = () => ''
+    await router.push('/')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+
+    expect(localeHead(ctx, { seo: false }).link).toEqual([])
+    expect(warn).not.toHaveBeenCalled()
+
+    localeHead(ctx, { seo: true })
+    expect(warn).toHaveBeenCalledWith('I18n `baseUrl` is required to generate valid SEO tag links.')
+    warn.mockRestore()
+  })
+
+  test('(#4182) strict seo does not require `baseUrl` when seo links are disabled', async () => {
+    const { router, ctx } = createTestContext('en', { strictSeo: true })
+    ctx.getBaseUrl = () => ''
+    await router.push('/')
+
+    expect(() => localeHead(ctx, { seo: false })).not.toThrow()
+    expect(() => localeHead(ctx, { seo: true })).toThrow('I18n `baseUrl` is required to generate valid SEO tag links.')
   })
 })
 
@@ -457,15 +478,84 @@ describe('_useSetI18nParams', () => {
     expect(patched.link.find(x => x.hreflang === 'nl')!.href).toBe('https://example.com/nl/products/grote-stoel')
   })
 
-  test('restores dynamic params after navigation', async () => {
+  // the route a page renders stays put once the page is left, it is what `useRoute()` gives a page
+  const pageRouteOf = (router: Router) => ({ path: router.currentRoute.value.path })
+
+  test('restores dynamic params when navigating within the same route', async () => {
     const { router, ctx } = createTestContext()
     await router.push('/products/big-chair')
 
-    const setI18nParams = _useSetI18nParams(ctx)
+    const setI18nParams = _useSetI18nParams(ctx, undefined, router, pageRouteOf(router))
     setI18nParams(chairParams)
 
     // navigation resets route meta, the composable re-applies the params
+    await router.push('/products/big-chair?page=2')
+    await nextTick()
+    expect(router.currentRoute.value.meta.nuxtI18nInternal).toEqual(chairParams)
+  })
+
+  test('(#4168) restores dynamic params when the same location is entered again', async () => {
+    const { router, ctx } = createTestContext()
+    await router.push('/products/big-chair?utm_source=x')
+
+    const setI18nParams = _useSetI18nParams(ctx, undefined, router, pageRouteOf(router))
+    setI18nParams(chairParams)
+
+    // nuxt restores the url of a prerendered page with a forced replace, a new route with the same `fullPath`
+    await router.replace({ ...router.currentRoute.value, force: true })
+    await nextTick()
+    expect(switchLocalePath(ctx, 'nl')).toBe('/nl/products/grote-stoel?utm_source=x')
+  })
+
+  test.each(['/', '/products/red-mug'])('(#4129) a page being left does not pass its params on to %s', async (path) => {
+    const { router, ctx } = createTestContext()
+    await router.push('/products/big-chair')
+
+    const setI18nParams = _useSetI18nParams(ctx, undefined, router, pageRouteOf(router))
+    setI18nParams(chairParams)
+
+    await router.push(path)
+    await nextTick()
+    expect(router.currentRoute.value.meta.nuxtI18nInternal).toBeUndefined()
+  })
+
+  test('ignores params set after the page has been left', async () => {
+    const { router, ctx } = createTestContext()
+    await router.push('/products/big-chair')
+    const setI18nParams = _useSetI18nParams(ctx, undefined, router, pageRouteOf(router))
+
     await router.push('/')
+    await nextTick()
+    setI18nParams(chairParams)
+
+    expect(router.currentRoute.value.meta.nuxtI18nInternal).toBeUndefined()
+  })
+
+  test('a page instance reused for another route keeps setting params', async () => {
+    const { router, ctx } = createTestContext()
+    await router.push('/products/big-chair')
+    // the route of a reused page follows the router
+    const pageRoute = { get path() { return router.currentRoute.value.path } }
+    const setI18nParams = _useSetI18nParams(ctx, undefined, router, pageRoute)
+
+    await router.push('/nl/products/grote-stoel')
+    await nextTick()
+    setI18nParams(chairParams)
+
+    expect(router.currentRoute.value.meta.nuxtI18nInternal).toEqual(chairParams)
+  })
+
+  test('outside of a page the params follow the current route', async () => {
+    const { router, ctx } = createTestContext()
+    await router.push('/')
+    const setI18nParams = _useSetI18nParams(ctx)
+
+    await router.push('/products/big-chair')
+    await nextTick()
+    setI18nParams(chairParams)
+    expect(router.currentRoute.value.meta.nuxtI18nInternal).toEqual(chairParams)
+
+    await router.push('/products/big-chair?page=2')
     await nextTick()
     expect(router.currentRoute.value.meta.nuxtI18nInternal).toEqual(chairParams)
   })
@@ -482,5 +572,37 @@ describe('_useSetI18nParams', () => {
     expect(patched.link.find(x => x.rel === 'canonical')!.href).toBe(
       'https://example.com/products/big-chair?canonical=1',
     )
+  })
+})
+
+describe('`SwitchLocalePathLink` html scan', () => {
+  test('is skipped while rendered paths are current and runs once params change them', async () => {
+    const { router, ctx } = createTestContext()
+    await router.push('/products/big-chair')
+    const resolve = (locale: string) => switchLocalePath(ctx, locale)
+    const rendered: [string, string][] = [['nl', resolve('nl')]]
+    expect(shouldScanSwitchLocalePathLinks(rendered, resolve, {})).toBe(false)
+
+    _useSetI18nParams(ctx)(chairParams)
+    expect(shouldScanSwitchLocalePathLinks(rendered, resolve, {})).toBe(true)
+  })
+
+  test('runs when the payload holds a server component', () => {
+    const island = { __nuxt_island: { key: 'ServerContext_abc' }, html: '' }
+    expect(shouldScanSwitchLocalePathLinks([], () => '', { ServerContext_abc: island })).toBe(true)
+  })
+
+  test('settling waits for params registered while settling', async () => {
+    const pending = new Set<Promise<void>>()
+    let settleLate!: () => void
+    pending.add(Promise.resolve().then(() => void pending.add(new Promise(resolve => (settleLate = resolve)))))
+    let settled = false
+    const done = settleI18nParams(pending).then(() => (settled = true))
+    await new Promise(resolve => setTimeout(resolve))
+    expect(settled).toBe(false)
+
+    settleLate()
+    await done
+    expect(settled).toBe(true)
   })
 })

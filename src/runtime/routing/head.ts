@@ -1,10 +1,11 @@
-import { type Ref, computed, getCurrentScope, onScopeDispose, ref, useHead, useRequestEvent, watch } from '#imports'
+import { type Ref, computed, getCurrentInstance, getCurrentScope, onScopeDispose, onServerPrefetch, ref, useHead, useRequestEvent, watch } from '#imports'
 import { assign } from '@intlify/shared'
 import { type HeadContext, localeHead as _localeHead } from '#i18n-kit/head'
 
 import type { I18nHeadMetaInfo, I18nHeadOptions, LocaleObject, SeoAttributesOptions } from '#internal-i18n-types'
 import type { ComposableContext } from '../composable-context'
 import type { I18nRouteMeta } from '../types'
+import type { RouteLocationNormalizedLoaded } from 'vue-router'
 import { localeRoute, switchLocalePath } from './routing'
 
 function patchHead(head: ComposableContext['head'] | undefined, input: I18nHeadMetaInfo): void {
@@ -43,7 +44,8 @@ function createHeadContext(
   // alternate links resolve through the same routing as navigation, shaped for the canonical domain
   const alternateCtx = { ...ctx, afterSwitchLocalePath: ctx.getAlternatePath }
 
-  if (!baseUrl && !ctx.routingOptions.domains) {
+  // links are only generated with `seo` enabled, a missing `baseUrl` affects nothing otherwise
+  if (config.seo && !baseUrl && !ctx.routingOptions.domains) {
     if (ctx.strictSeo) {
       throw new Error('I18n `baseUrl` is required to generate valid SEO tag links.')
     }
@@ -116,11 +118,24 @@ export function _useSetI18nParams(
   ctx: ComposableContext,
   seo?: SeoAttributesOptions,
   router = ctx.router,
+  /** The route of the page the params belong to, absent outside of a page */
+  pageRoute?: Pick<RouteLocationNormalizedLoaded, 'path'>,
 ): (params: I18nRouteMeta) => void {
   const head = ctx.strictSeo ? ctx.head : useHead({})
   const evt = ctx.strictSeo && import.meta.server && useRequestEvent()
 
+  // settled once the setup and what it awaited completed, or once params are set: a server prefetch
+  // registered outside of setup never runs, the client registers it for matching `useId()` boundaries
+  let settle = () => {}
+  if (getCurrentInstance()) {
+    const settled = new Promise<void>(resolve => (settle = resolve))
+    onServerPrefetch(settle)
+    import.meta.server && ctx.pendingI18nParams.add(settled)
+  }
+
   const _i18nParams = ref({})
+  // a page stays mounted while the next one resolves, its params are not for the route being entered (#4129)
+  const ownsCurrentRoute = () => pageRoute == null || pageRoute.path === router.currentRoute.value.path
   const i18nParams = computed({
     get() {
       return router.currentRoute.value.meta[__DYNAMIC_PARAMS_KEY__]
@@ -135,8 +150,10 @@ export function _useSetI18nParams(
   })
 
   const unsub = watch(
-    () => router.currentRoute.value.fullPath,
+    // every navigation has a new route with its own `meta`, also when `fullPath` stays the same (#4168)
+    () => router.currentRoute.value,
     () => {
+      if (!ownsCurrentRoute()) { return }
       router.currentRoute.value.meta[__DYNAMIC_PARAMS_KEY__] = _i18nParams.value
       ctx.strictSeo && updateState()
     },
@@ -158,6 +175,10 @@ export function _useSetI18nParams(
   })
 
   return function (params: I18nRouteMeta) {
+    settle()
+    // data resolving after the user has navigated away
+    if (!ownsCurrentRoute()) { return }
+
     i18nParams.value = { ...params }
     ctx.strictSeo && updateState()
     if (!ctx.strictSeo) {
@@ -165,4 +186,13 @@ export function _useSetI18nParams(
       patchHead(head, val)
     }
   }
+}
+
+// settling can render components that register more params, repeat until none are added
+export async function settleI18nParams(pending: Set<Promise<void>>): Promise<void> {
+  let size: number
+  do {
+    size = pending.size
+    await Promise.all(pending)
+  } while (pending.size !== size)
 }

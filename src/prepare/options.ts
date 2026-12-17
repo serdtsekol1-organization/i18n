@@ -2,7 +2,8 @@ import type { I18nNuxtContext } from '../context'
 import type { Nuxt } from '@nuxt/schema'
 import { logger, normalizeDomainLocale } from '../utils'
 import { checkLayerOptions } from '../layers'
-import { isString } from '@intlify/shared'
+import { DEFAULT_OPTIONS } from '../constants'
+import { isFunction, isString } from '@intlify/shared'
 
 export function prepareOptions(ctx: I18nNuxtContext, nuxt: Nuxt) {
   const { options, rawOptions } = ctx
@@ -16,6 +17,21 @@ export function prepareOptions(ctx: I18nNuxtContext, nuxt: Nuxt) {
       '[nuxt-i18n] `bundle.compositionOnly` option and `types` option are conflicting: '
       + `bundle.compositionOnly: ${options.bundle.compositionOnly}, types: ${JSON.stringify(options.types)}`,
     )
+  }
+
+  // inline module options are only part of the resolved `options`
+  if (options.types === 'legacy') {
+    logger.warn('`types: \'legacy\'` is deprecated and will be removed in v11, only `\'composition\'` types will be supported.')
+  }
+
+  for (const key of ['routesNameSeparator', 'defaultLocaleRouteNameSuffix'] as const) {
+    if (rawOptions[key] != null || options[key] !== DEFAULT_OPTIONS[key]) {
+      logger.warn(`\`${key}\` is deprecated and will be removed in v11.`)
+    }
+  }
+
+  if (isFunction(options.baseUrl)) {
+    logger.warn('Configuring `baseUrl` as a function is deprecated and will be removed in v11, use a string or runtime config instead.')
   }
 
   if (rawOptions.autoDeclare && nuxt.options.imports.autoImport === false) {
@@ -51,7 +67,8 @@ export function prepareOptions(ctx: I18nNuxtContext, nuxt: Nuxt) {
     )
   }
 
-  if (options.experimental?.compactRoutes) {
+  // only when enabled by the project, the routes of other projects fall back without a warning
+  if (rawOptions.experimental?.compactRoutes) {
     const conflicts: string[] = []
     if (strategy === 'no_prefix') { conflicts.push('`strategy: "no_prefix"`') }
     if (options.differentDomains) { conflicts.push('`differentDomains`') }

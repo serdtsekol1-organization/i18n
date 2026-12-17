@@ -1,4 +1,4 @@
-import { addComponent, addImports, addImportsSources, addPlugin, addTemplate, addTypeTemplate, addVitePlugin, defineNuxtModule, resolveModule, useNitro } from '@nuxt/kit'
+import { addComponent, addImportsSources, addPlugin, addTemplate, addTypeTemplate, addVitePlugin, defineNuxtModule, resolveModule, updateRuntimeConfig, useNitro } from '@nuxt/kit'
 import { defu } from 'defu'
 import { setupPages } from './pages'
 import { setupNitro } from './nitro'
@@ -13,8 +13,39 @@ import { prepareTypeGeneration } from './prepare/type-generation'
 import { relative } from 'pathe'
 import { generateTemplateNuxtI18nOptions } from './template'
 import { generateI18nTypes, simplifyLocaleOptions } from './gen'
+import { resolveVueI18nPackages } from './utils'
 
 const moduleURL = new URL(import.meta.url)
+
+// `false`, or the options typed by their defaults as Nuxt infers them
+const DETECT_BROWSER_LANGUAGE_JSON_SCHEMA = {
+  anyOf: [
+    { const: false },
+    {
+      type: 'object',
+      properties: {
+        ...Object.fromEntries(
+          Object.entries(DEFAULT_OPTIONS.detectBrowserLanguage).map(([key, value]) => [key, value == null ? {} : { type: typeof value }]),
+        ),
+        // also accepts `null`, which its default does not describe
+        fallbackLocale: { type: ['null', 'string'] },
+      },
+    },
+  ],
+}
+
+// Standard Schema, Nuxt only reads its JSON Schema so nothing is validated here
+const DETECT_BROWSER_LANGUAGE_SCHEMA = {
+  '~standard': {
+    version: 1,
+    vendor: 'nuxt-i18n',
+    validate: (value: unknown) => ({ value }),
+    jsonSchema: {
+      input: () => DETECT_BROWSER_LANGUAGE_JSON_SCHEMA,
+      output: () => DETECT_BROWSER_LANGUAGE_JSON_SCHEMA,
+    },
+  },
+}
 
 export * from './types'
 
@@ -24,6 +55,7 @@ export default defineNuxtModule<NuxtI18nOptions>({
     configKey: 'i18n',
     compatibility: {
       nuxt: '>=3.0.0-rc.11',
+      server: 'nitro3',
       // eslint-disable-next-line @typescript-eslint/ban-ts-comment
       // @ts-ignore property removed in Nuxt 4
       bridge: false,
@@ -45,14 +77,10 @@ export default defineNuxtModule<NuxtI18nOptions>({
       filePath: ctx.resolver.resolve(ctx.runtimeDir, 'components/SwitchLocalePathLink'),
     })
 
-    addImports({
-      name: 'useI18n',
-      from: 'vue-i18n',
-    })
-
     addImportsSources({
       from: ctx.resolver.resolve(ctx.runtimeDir, 'composables/index'),
       imports: [
+        'useI18n',
         'useRouteBaseName',
         'useLocalePath',
         'useLocaleRoute',
@@ -78,19 +106,20 @@ export default defineNuxtModule<NuxtI18nOptions>({
       '@intlify/message-compiler',
     ]
 
+    const resolveFrom = resolveVueI18nPackages(nuxt.options.rootDir, moduleURL)
     for (const dep of deps) {
       if (dep === 'vue-i18n' || dep === '@intlify/core') { continue }
-      nuxt.options.alias[dep] = resolveModule(dep, { url: moduleURL })
+      nuxt.options.alias[dep] = resolveModule(dep, { url: resolveFrom[dep] ?? moduleURL })
     }
     const vueI18nRuntimeOnly = !nuxt.options.dev && !nuxt.options._prepare && ctx.options.bundle?.runtimeOnly
-    nuxt.options.alias['vue-i18n'] = resolveModule(`vue-i18n/dist/vue-i18n${vueI18nRuntimeOnly ? '.runtime' : ''}`, { url: moduleURL })
+    nuxt.options.alias['vue-i18n'] = resolveModule(`vue-i18n/dist/vue-i18n${vueI18nRuntimeOnly ? '.runtime' : ''}`, { url: resolveFrom['vue-i18n'] })
     nuxt.options.alias['@intlify/core'] = resolveModule(`@intlify/core/dist/core.node`, { url: moduleURL })
     nuxt.options.build.transpile.push('@nuxtjs/i18n', ...deps)
 
     // the aliased node build has no declaration file, drop the generated paths entries
     // so TS resolves types from the package `types` export (`dist/core.d.ts`) instead
-    nuxt.hook('prepare:types', ({ tsConfig, nodeTsConfig, sharedTsConfig }) => {
-      for (const cfg of [tsConfig, nodeTsConfig, sharedTsConfig]) {
+    nuxt.hook('prepare:types', ({ tsConfig, nodeTsConfig, sharedTsConfig, serverTsConfig }) => {
+      for (const cfg of [tsConfig, nodeTsConfig, sharedTsConfig, serverTsConfig]) {
         delete cfg?.compilerOptions?.paths?.['@intlify/core']
       }
     })
@@ -200,6 +229,12 @@ export default defineNuxtModule<NuxtI18nOptions>({
         ) as I18nPublicRuntimeConfig['domainLocales'],
       })
 
+      // the type inferred from the default rejects `false` on Nuxt 5, the seeded value stays the default
+      // skipped on Nuxt 4 - any declared schema replaces Nitro's `useRuntimeConfig` with a slower one
+      if (nuxt.options.future.compatibilityVersion >= 5) {
+        await updateRuntimeConfig({ public: { i18n: { detectBrowserLanguage: DETECT_BROWSER_LANGUAGE_SCHEMA } } })
+      }
+
       nuxt.options.runtimeConfig.public.i18n.locales = simplifyLocaleOptions(resolved, nuxt)
 
       // Prerender the hashed messages routes into `.output/public/` so lazy-loaded messages ship
@@ -260,7 +295,7 @@ export interface ModuleRuntimeHooks {
     oldLocale: Locale
     newLocale: Locale
     initialSetup: boolean
-    /** @deprecated use `const context = useNuxtApp()` outside hook scope instead */
+    /** @deprecated will be removed in v11, use `const context = useNuxtApp()` outside hook scope instead */
     context: Context
   }) => HookResult
 
@@ -273,11 +308,12 @@ declare module '#app' {
 }
 
 declare module '@nuxt/schema' {
+  // typed through the interface so other modules can add their own options to it (#4138)
   interface NuxtConfig {
-    ['i18n']?: Partial<UserNuxtI18nOptions>
+    ['i18n']?: Partial<ModuleOptions>
   }
   interface NuxtOptions {
-    ['i18n']: UserNuxtI18nOptions
+    ['i18n']: ModuleOptions
   }
   interface NuxtHooks extends ModuleHooks {}
   interface PublicRuntimeConfig extends ModulePublicRuntimeConfig {}

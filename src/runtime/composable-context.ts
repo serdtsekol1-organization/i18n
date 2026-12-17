@@ -1,7 +1,9 @@
-import { useHead, useNuxtApp, useRequestURL, useRouter } from '#imports'
+import { useHead, useRequestURL } from '#imports'
+import { type ShallowRef, shallowRef } from 'vue'
 import { createRoutingContext } from './routing/context'
 
 import type { NuxtApp } from '#app'
+import type { Router } from 'vue-router'
 import type { I18nHeadMetaInfo, I18nHeadOptions } from '#internal-i18n-types'
 import type { NuxtI18nContext } from './context'
 import type { RoutingContext } from './routing/context'
@@ -31,6 +33,12 @@ export type ComposableContext = RoutingContext & {
   metaState: Required<I18nHeadMetaInfo>
   seoSettings: I18nHeadOptions
   localePathPayload: Record<string, Record<string, string> | false>
+  /** Server only */
+  pendingI18nParams: Set<Promise<void>>
+  /** Server only */
+  switchLocalePaths: [locale: string, path: string][]
+  /** Whether the server rendered html is being hydrated, rendering has to match what the server knew */
+  hydrating: ShallowRef<boolean>
 }
 
 export function useComposableContext(nuxtApp: NuxtApp): ComposableContext {
@@ -43,10 +51,20 @@ export function useComposableContext(nuxtApp: NuxtApp): ComposableContext {
   return context
 }
 
-export function createComposableContext(ctx: NuxtI18nContext, nuxtApp: NuxtApp = useNuxtApp()): ComposableContext {
+/**
+ * The app's router, read from the app instead of the ambient `useRouter()` (#4148). This module
+ * is typechecked without pages, where `$router` is typed as Nuxt's built-in router
+ */
+export const getRouter = (nuxtApp: NuxtApp) => nuxtApp.$router as unknown as Router
+
+export function createComposableContext(ctx: NuxtI18nContext, nuxtApp: NuxtApp): ComposableContext {
   const localePathPayload = getLocalePathPayload(nuxtApp)
+  const hydrating = shallowRef(import.meta.client && !!nuxtApp.isHydrating)
+  if (hydrating.value) {
+    nuxtApp.hooks.hookOnce('app:suspense:resolve', () => { hydrating.value = false })
+  }
   const routingCtx = createRoutingContext({
-    router: useRouter(),
+    router: getRouter(nuxtApp),
     defaultLocale: ctx.getDefaultLocale(),
     configuredDefaultLocale: ctx.config.defaultLocale || '',
     getLocale: ctx.getLocale,
@@ -80,6 +98,9 @@ export function createComposableContext(ctx: NuxtI18nContext, nuxtApp: NuxtApp =
         || __I18N_STRICT_SEO__,
     },
     localePathPayload,
+    pendingI18nParams: new Set(),
+    switchLocalePaths: [],
+    hydrating,
     routingOptions: {
       // `x-default` annotates the page cluster, so every domain has to agree on it - unlike the
       // routing `defaultLocale` above, which is the current host's unprefixed locale
@@ -91,7 +112,7 @@ export function createComposableContext(ctx: NuxtI18nContext, nuxtApp: NuxtApp =
   }
 }
 
-function getLocalePathPayload(nuxtApp = useNuxtApp()) {
+function getLocalePathPayload(nuxtApp: NuxtApp) {
   const payload = import.meta.client && document.querySelector(`[data-nuxt-i18n-slp="${nuxtApp._id}"]`)?.textContent
   return JSON.parse(payload || '{}') as Record<string, Record<string, string> | false>
 }

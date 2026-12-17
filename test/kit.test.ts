@@ -4,13 +4,14 @@ import { createMemoryHistory, createRouter, type RouteLocationRaw, type Router }
 import {
   localePath as _localePath,
   switchLocalePath as _switchLocalePath,
-  localeRoute as _localeRoute
+  localeRoute as _localeRoute,
+  isLocaleSwitch as _isLocaleSwitch
 } from '../src/runtime/routing/routing'
 import { ref, unref } from 'vue'
 import { buildNuxt, loadNuxt } from '@nuxt/kit'
 import { resolve } from 'pathe'
 import { localizeRoutes } from '../src/routing'
-import { setupMultiDomainLocales } from '../src/runtime/routing/domain'
+import { resolveDomainRoutes } from '../src/runtime/routing/domain'
 import { createTestBaseUrls, getNormalizedLocales } from './pages/utils'
 import { resolveDefaultLocale } from '../src/runtime/shared/locales'
 import type { NuxtPage } from '@nuxt/schema'
@@ -300,6 +301,48 @@ describe.each(STRATEGIES)('routing context (strategy: %s)', strategy => {
     expect(switchLocalePath('en')).toEqual(pp('/%E7%B4%84', 'en'))
     expect(switchLocalePath('ja')).toEqual(pp('/%E7%B4%84', 'ja'))
   })
+
+  test('isLocaleSwitch', async () => {
+    const isLocaleSwitch = (path: string) => _isLocaleSwitch(ctx, router.resolve(path), router.currentRoute.value)
+    // unprefixed routes have no other locale to navigate to
+    const localized = strategy !== 'no_prefix'
+
+    await router.push(pp('/about', 'ja') + '?foo=1#bar')
+    expect(isLocaleSwitch(pp('/about', 'en') + '?foo=1#bar')).toBe(localized)
+    // another page, the same locale, or a new hash to scroll to
+    expect(isLocaleSwitch(pp('/', 'en'))).toBe(false)
+    expect(isLocaleSwitch(pp('/', 'ja'))).toBe(false)
+    expect(isLocaleSwitch(pp('/about', 'en') + '?foo=1#other')).toBe(false)
+
+    await router.push(pp('/count/1', 'ja'))
+    expect(isLocaleSwitch(pp('/count/1', 'en'))).toBe(localized)
+    expect(isLocaleSwitch(pp('/count/2', 'en'))).toBe(false)
+
+    // an encoded slash is part of the param, not a path separator
+    await router.push(pp('/count/a%2Fb', 'ja'))
+    expect(isLocaleSwitch(pp('/count/a%2Fb', 'en'))).toBe(localized)
+    expect(isLocaleSwitch(pp('/count/a/b', 'en'))).toBe(false)
+    await router.push(pp('/count/a%252Fb', 'ja'))
+    expect(isLocaleSwitch(pp('/count/a%252Fb', 'en'))).toBe(localized)
+    expect(isLocaleSwitch(pp('/count/a%2Fb', 'en'))).toBe(false)
+
+    // a path written unencoded matches its encoded form
+    await router.push(pp('/count/三', 'ja'))
+    expect(isLocaleSwitch(pp('/count/三', 'en'))).toBe(localized)
+    expect(isLocaleSwitch(pp('/count/%E4%B8%89', 'en'))).toBe(localized)
+
+    // params localized with `useSetI18nParams`
+    await router.push(pp('/count/1', 'ja'))
+    router.currentRoute.value.meta.nuxtI18nInternal = { en: { id: 'one' } }
+    expect(isLocaleSwitch(pp('/count/one', 'en'))).toBe(localized)
+    expect(isLocaleSwitch(pp('/count/1', 'en'))).toBe(false)
+
+    // a route without localized variants switches to an empty path, which is not the root
+    const removeRoute = router.addRoute({ path: '/ja/unlocalized', component: {} })
+    await router.push('/ja/unlocalized')
+    expect(isLocaleSwitch(pp('/', 'en'))).toBe(false)
+    removeRoute()
+  })
 })
 
 describe('switchLocalePath with differentDomains', () => {
@@ -325,10 +368,9 @@ describe('switchLocalePath with differentDomains', () => {
       differentDomains: true,
       locales
     })
-    const router = createRouter({ routes: localized as any, history: createMemoryHistory() })
     // resolved the way the runtime does, rather than supplied, so the test cannot drift from it
     const hostDefault = resolveDefaultLocale(opts.host, opts.defaultLocale, locales)
-    setupMultiDomainLocales(hostDefault, opts.strategy, router)
+    const router = createRouter({ routes: resolveDomainRoutes(localized as any, hostDefault, opts.strategy), history: createMemoryHistory() })
 
     const ctx = createRoutingContext({
       router,
@@ -479,5 +521,85 @@ describe('switchLocalePath with differentDomains', () => {
     expect(_switchLocalePath(ctx, 'no')).toBe('/no/about')
     // domain defaults of other hosts stay reachable through their prefixed paths
     expect(_switchLocalePath(ctx, 'fr')).toBe('/fr/about')
+  })
+})
+
+describe('routing context with `compactRoutes`', () => {
+  test('resolving a route for the default locale keeps the `locale` param of the given route', async () => {
+    const locales = getNormalizedLocales([{ code: 'en', language: 'en' }, { code: 'ja', language: 'ja' }])
+    const localized = localizeRoutes([{ path: '/about', name: 'about' }] as LocalizableRoute[], {
+      ...routingOptions,
+      strategy: 'prefix_except_default',
+      compactRoutes: true,
+      locales
+    })
+    const router = createRouter({ routes: localized as any, history: createMemoryHistory() })
+    const ctx = createRoutingContext({
+      router,
+      defaultLocale: DEFAULT_LOCALE,
+      configuredDefaultLocale: DEFAULT_LOCALE,
+      strategy: 'prefix_except_default',
+      routing: true,
+      domains: false,
+      trailingSlash: false,
+      strictSeo: false,
+      compactRoutes: true,
+      getLocale: () => 'ja',
+      getLocales: () => locales,
+      getBaseUrl: () => 'http://localhost',
+      getCanonicalBaseUrl: () => 'http://localhost',
+      getHost: () => 'localhost'
+    })
+
+    await router.push('/ja/about')
+    // the params object is shared with the current route, `<NuxtPage>` keys the page by them
+    const route = router.currentRoute.value
+
+    expect(_localePath(ctx, route, 'en')).toBe('/about')
+    expect(route.params).toEqual({ locale: 'ja' })
+  })
+})
+
+describe('routing context with a catch-all route', () => {
+  test.each([
+    { trailingSlash: true, en: '/posts/first/', ja: '/ja/posts/first/' },
+    { trailingSlash: false, en: '/posts/first', ja: '/ja/posts/first' }
+  ])('(#4135) the trailing slash of the visited path gives way to `trailingSlash: $trailingSlash`', async ({ trailingSlash, en, ja }) => {
+    const locales = getNormalizedLocales([{ code: 'en', language: 'en' }, { code: 'ja', language: 'ja' }])
+    const localized = localizeRoutes([{ path: '/:slug(.*)*', name: 'slug' }] as LocalizableRoute[], {
+      ...routingOptions,
+      strategy: 'prefix_except_default',
+      trailingSlash,
+      locales
+    })
+    const router = createRouter({ routes: localized as any, history: createMemoryHistory() })
+    const ctx = createRoutingContext({
+      router,
+      defaultLocale: DEFAULT_LOCALE,
+      configuredDefaultLocale: DEFAULT_LOCALE,
+      strategy: 'prefix_except_default',
+      routing: true,
+      domains: false,
+      trailingSlash,
+      strictSeo: false,
+      compactRoutes: false,
+      getLocale: () => 'en',
+      getLocales: () => locales,
+      getBaseUrl: () => 'http://localhost',
+      getCanonicalBaseUrl: () => 'http://localhost',
+      getHost: () => 'localhost'
+    })
+
+    await router.push('/ja/posts/first/')
+    const route = router.currentRoute.value
+
+    expect(_switchLocalePath(ctx, 'en')).toBe(en)
+    expect(_switchLocalePath(ctx, 'ja')).toBe(ja)
+    expect(_localePath(ctx, '/posts/first/', 'ja')).toBe(ja)
+    // the params are shared with the current route, the page reads the segments as matched
+    expect(route.params).toEqual({ slug: ['posts', 'first', ''] })
+
+    await router.push('/posts/first')
+    expect(_switchLocalePath(ctx, 'ja')).toBe(ja)
   })
 })
